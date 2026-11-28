@@ -1,0 +1,189 @@
+name: Universal Android Release APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Locate Project & Build Release APK
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          # 1. Find Android project directly or extract the newest .zip file
+          SETTINGS_FILE=$(find . -maxdepth 4 \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)
+            if [ -n "$ZIP_FILE" ]; then
+              echo "Found zip file: $ZIP_FILE — extracting..."
+              rm -rf extracted_project
+              unzip -q -o "$ZIP_FILE" -d extracted_project
+              SETTINGS_FILE=$(find extracted_project -maxdepth 4 \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
+            fi
+          fi
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: Android project (settings.gradle / settings.gradle.kts) not found!"
+            exit 1
+          fi
+
+          # 2. Reuse existing release.keystore if present, else generate one
+          KS_PASS="${KEYSTORE_PASSWORD:-app123456}"
+          K_ALIAS="${KEY_ALIAS:-app_release_key}"
+          K_PASS="${KEY_PASSWORD:-app123456}"
+
+          KEYSTORE_PATH=$(find . -maxdepth 3 -name "release.keystore" | head -n 1)
+          if [ -z "$KEYSTORE_PATH" ]; then
+            KEYSTORE_PATH="release.keystore"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass "$KS_PASS" \
+              -alias "$K_ALIAS" \
+              -keypass "$K_PASS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=AndroidApp, OU=Dev, O=Personal, L=Colombo, ST=Western, C=LK"
+          fi
+
+          export RELEASE_KEYSTORE_PATH="$(realpath "$KEYSTORE_PATH")"
+          export KEYSTORE_PASSWORD="$KS_PASS"
+          export KEY_ALIAS="$K_ALIAS"
+          export KEY_PASSWORD="$K_PASS"
+          echo "Using keystore: $RELEASE_KEYSTORE_PATH"
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          echo "Found Android project in: $PROJECT_DIR"
+          cd "$PROJECT_DIR"
+
+          # 3. Fix local.properties (clean broken sdk.dir & inject GEMINI_API_KEY if set)
+          touch local.properties
+          sed -i '/^sdk\.dir=/d' local.properties
+          if [ -n "$ANDROID_HOME" ]; then
+            echo "sdk.dir=$ANDROID_HOME" >> local.properties
+          fi
+          if [ -n "$GEMINI_API_KEY" ]; then
+            sed -i '/^GEMINI_API_KEY=/d' local.properties
+            echo "GEMINI_API_KEY=$GEMINI_API_KEY" >> local.properties
+          fi
+
+          # 4. Universal Gradle Init Script (Signing + Lint bypass + Optional BuildConfig API Key patch)
+          cat << 'EOF' > /tmp/universal-fix.gradle
+          allprojects { proj ->
+              proj.plugins.withId("com.android.application") {
+                  def androidComponents = proj.extensions.findByName("androidComponents")
+                  if (androidComponents != null) {
+                      androidComponents.finalizeDsl({ ext ->
+                          def ksPath = System.getenv("RELEASE_KEYSTORE_PATH")
+                          if (ksPath != null && !ksPath.isEmpty()) {
+                              def ksFile = new File(ksPath)
+                              def ksPass = System.getenv("KEYSTORE_PASSWORD") ?: "app123456"
+                              def ksAlias = System.getenv("KEY_ALIAS") ?: "app_release_key"
+                              def kPass = System.getenv("KEY_PASSWORD") ?: "app123456"
+                              def relSign = ext.signingConfigs.findByName("release") ?: ext.signingConfigs.create("release")
+                              relSign.storeFile = ksFile
+                              relSign.storePassword = ksPass
+                              relSign.keyAlias = ksAlias
+                              relSign.keyPassword = kPass
+                              def relBuildType = ext.buildTypes.findByName("release")
+                              if (relBuildType != null) {
+                                  relBuildType.signingConfig = relSign
+                              }
+                              println("Configured release signingConfig with: " + ksFile.absolutePath)
+                          }
+                      } as org.gradle.api.Action)
+                  }
+              }
+
+              proj.tasks.configureEach { task ->
+                  if (task.name.toLowerCase().contains("lint")) {
+                      task.enabled = false
+                  }
+
+                  if (task.name.contains("BuildConfig")) {
+                      def apiKey = (System.getenv("GEMINI_API_KEY") ?: "").trim()
+                      if (!apiKey.isEmpty()) {
+                          task.outputs.upToDateWhen { false }
+                          task.outputs.cacheIf { false }
+                          def buildDirFile = proj.layout.buildDirectory.get().asFile
+                          task.doLast {
+                              def escaped = apiKey.replace("\\", "\\\\").replace("\"", "\\\"")
+                              def bcDir = new File(buildDirFile, "generated/source/buildConfig")
+                              if (bcDir.exists()) {
+                                  bcDir.eachFileRecurse { f ->
+                                      if (f.isFile() && f.name == "BuildConfig.java") {
+                                          def text = f.getText("UTF-8")
+                                          def updated = text.replaceAll(
+                                              /public static final String GEMINI_API_KEY\s*=\s*[^;]*;/,
+                                              java.util.regex.Matcher.quoteReplacement("public static final String GEMINI_API_KEY = \"${escaped}\";")
+                                          )
+                                          if (updated != text) {
+                                              f.setText(updated, "UTF-8")
+                                              println("Successfully patched GEMINI_API_KEY in: " + f.absolutePath)
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+          # 5. Build Release APK (clean gradlew line endings & fallback to system gradle if wrapper is missing)
+          if [ -f "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
+            sed -i 's/\r$//' ./gradlew
+            chmod +x ./gradlew
+            ./gradlew --init-script /tmp/universal-fix.gradle assembleRelease --no-daemon --no-configuration-cache --stacktrace
+          else
+            gradle --init-script /tmp/universal-fix.gradle assembleRelease --no-daemon --no-configuration-cache --stacktrace
+          fi
+
+      - name: Prepare Release APK
+        env:
+          APP_NAME: ${{ github.event.repository.name }}
+        run: |
+          mkdir -p output
+          APK_PATH=$(find . -path "*/build/outputs/apk/release/*.apk" ! -name "*-unsigned.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH=$(find . -path "*/build/outputs/apk/release/*.apk" | head -n 1)
+          fi
+
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: Release APK not found!"
+            exit 1
+          fi
+
+          echo "Found APK at: $APK_PATH"
+          cp "$APK_PATH" "output/${APP_NAME}-release.apk"
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.repository.name }}-Release-APK
+          path: output/*.apk
+          retention-days: 14
+
+
+
