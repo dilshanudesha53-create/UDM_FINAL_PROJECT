@@ -1,8 +1,15 @@
 name: Universal Android Release APK
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [ main, master ]
+    paths-ignore:
+      - 'release.keystore'
+      - '**/build.gradle'
+      - '**/build.gradle.kts'
   workflow_dispatch:
 
 jobs:
@@ -12,6 +19,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -22,13 +31,15 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Locate Project & Build Release APK
+      - name: Locate Project, Persist Keystore, Bump versionCode & Build Release APK
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -e
+
           # 1. Find Android project directly or extract the newest .zip file
           SETTINGS_FILE=$(find . -maxdepth 4 \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
 
@@ -47,14 +58,19 @@ jobs:
             exit 1
           fi
 
-          # 2. Reuse existing release.keystore if present, else generate one
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          echo "Found Android project in: $PROJECT_DIR"
+
+          # 2. Reuse existing release.keystore if present, else generate one and mark for commit
           KS_PASS="${KEYSTORE_PASSWORD:-app123456}"
           K_ALIAS="${KEY_ALIAS:-app_release_key}"
           K_PASS="${KEY_PASSWORD:-app123456}"
 
           KEYSTORE_PATH=$(find . -maxdepth 3 -name "release.keystore" | head -n 1)
+          KEYSTORE_CREATED=false
           if [ -z "$KEYSTORE_PATH" ]; then
             KEYSTORE_PATH="release.keystore"
+            echo "Generating persistent release.keystore..."
             keytool -genkeypair -v \
               -keystore "$KEYSTORE_PATH" \
               -storepass "$KS_PASS" \
@@ -64,6 +80,7 @@ jobs:
               -keysize 2048 \
               -validity 10000 \
               -dname "CN=AndroidApp, OU=Dev, O=Personal, L=Colombo, ST=Western, C=LK"
+            KEYSTORE_CREATED=true
           fi
 
           export RELEASE_KEYSTORE_PATH="$(realpath "$KEYSTORE_PATH")"
@@ -72,11 +89,38 @@ jobs:
           export KEY_PASSWORD="$K_PASS"
           echo "Using keystore: $RELEASE_KEYSTORE_PATH"
 
-          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-          echo "Found Android project in: $PROJECT_DIR"
+          # 3. Automatically bump versionCode by +1 in app/build.gradle(.kts)
+          APP_GRADLE=$(find "$PROJECT_DIR" -maxdepth 2 \( -name "build.gradle.kts" -o -name "build.gradle" \) | grep -E "app/build\.gradle(\.kts)?$" | head -n 1)
+          VERSION_BUMPED=false
+          if [ -n "$APP_GRADLE" ] && grep -qE "versionCode\s*=?\s*[0-9]+" "$APP_GRADLE"; then
+            CURRENT_VC=$(grep -oE "versionCode\s*=?\s*[0-9]+" "$APP_GRADLE" | head -n 1 | grep -oE "[0-9]+")
+            NEXT_VC=$((CURRENT_VC + 1))
+            sed -i -E "0,/(versionCode\s*=?\s*)[0-9]+/s//\1${NEXT_VC}/" "$APP_GRADLE"
+            echo "Bumped versionCode in $APP_GRADLE: $CURRENT_VC -> $NEXT_VC"
+            VERSION_BUMPED=true
+          else
+            echo "Warning: Could not auto-bump versionCode in $APP_GRADLE"
+          fi
+
+          # 4. Commit generated release.keystore and/or bumped versionCode back to repo
+          if [ "$KEYSTORE_CREATED" = true ] || [ "$VERSION_BUMPED" = true ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if [ "$KEYSTORE_CREATED" = true ]; then
+              git add -f "$KEYSTORE_PATH" || true
+            fi
+            if [ "$VERSION_BUMPED" = true ]; then
+              git add "$APP_GRADLE" || true
+            fi
+            if ! git diff --staged --quiet; then
+              git commit -m "chore: persist release keystore and bump versionCode"
+              git push origin HEAD:"${GITHUB_REF##refs/heads/}" || true
+            fi
+          fi
+
           cd "$PROJECT_DIR"
 
-          # 3. Fix local.properties (clean broken sdk.dir & inject GEMINI_API_KEY if set)
+          # 5. Fix local.properties (clean broken sdk.dir & inject GEMINI_API_KEY if set)
           touch local.properties
           sed -i '/^sdk\.dir=/d' local.properties
           if [ -n "$ANDROID_HOME" ]; then
@@ -87,7 +131,7 @@ jobs:
             echo "GEMINI_API_KEY=$GEMINI_API_KEY" >> local.properties
           fi
 
-          # 4. Universal Gradle Init Script (Signing + Lint bypass + Optional BuildConfig API Key patch)
+          # 6. Universal Gradle Init Script (Signing + Lint bypass + Optional BuildConfig API Key patch)
           cat << 'EOF' > /tmp/universal-fix.gradle
           allprojects { proj ->
               proj.plugins.withId("com.android.application") {
@@ -151,7 +195,7 @@ jobs:
           }
           EOF
 
-          # 5. Build Release APK (clean gradlew line endings & fallback to system gradle if wrapper is missing)
+          # 7. Build Release APK (clean gradlew line endings & fallback to system gradle if wrapper is missing)
           if [ -f "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
             sed -i 's/\r$//' ./gradlew
             chmod +x ./gradlew
@@ -184,6 +228,4 @@ jobs:
           name: ${{ github.event.repository.name }}-Release-APK
           path: output/*.apk
           retention-days: 14
-
-
 
